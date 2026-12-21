@@ -1,27 +1,91 @@
 <!doctype html><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Trading bot</title>
+<title>Smart Trade AI</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-body{font-family:system-ui;margin:16px;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000)}
-table{width:100%;border-collapse:collapse}td{padding:8px 4px;border-bottom:1px solid #8885}
-pre{white-space:pre-wrap;font:13px system-ui}
+:root{color-scheme:dark}
+body{margin:0;background:#10151f;color:#e8ecf2;font:14px system-ui;font-variant-numeric:tabular-nums}
+header,section{padding:12px 14px}
+small,.m{color:#8a94a6}
+.up{color:#2fc58c}.dn{color:#f25767}
+#total{font-size:30px;font-weight:700}
+nav{display:flex;gap:20px;padding:0 14px;border-bottom:1px solid #252d3b;position:sticky;top:0;background:#10151f}
+nav button{background:none;border:0;border-bottom:2px solid transparent;color:#8a94a6;padding:12px 0;font:600 14px system-ui}
+nav button.on{color:#fff;border-color:#5b8cff}
+.row{display:flex;justify-content:space-between;gap:8px;padding:10px 0;border-bottom:1px solid #1d2431}
+.row>*{flex:1}.row>:last-child{text-align:right}
+input{width:100%;box-sizing:border-box;padding:10px;background:#1a2130;border:0;border-radius:6px;color:#fff}
+canvas{width:100%;height:220px}
 </style>
-<h2 id="pnl">Loading…</h2><p>Testnet mode</p><table id="coins"></table>
-<h3>Activity</h3><pre id="log"></pre>
+<header><small id="msg">Demo futures</small><div>Unrealized PnL (USDT)</div>
+<div id="total">--</div><small>Aaj ka realized PnL: <b id="day">--</b></small></header>
+<nav><button data-t="pos" class="on">Positions</button><button data-t="mkt">Markets</button><button data-t="act">Activity</button></nav>
+<section id="chartBox" hidden><b id="name"></b><canvas id="chart"></canvas><small>5 minute candles</small></section>
+<section id="pos"></section>
+<section id="mkt" hidden><input id="q" placeholder="Coin search karo"><div id="list"></div></section>
+<section id="act" hidden></section>
 <script>
 const $ = id => document.getElementById(id);
-Telegram.WebApp.ready(); Telegram.WebApp.expand();
-async function load() {
-  try {
-    const r = await fetch("/api/status", { headers: { "x-init-data": Telegram.WebApp.initData } });
-    if (!r.ok) { $("pnl").textContent = r.status === 401 ? "Access nahi hai. Telegram bot se kholo." : "Server error"; return; }
-    const d = await r.json();
-    $("pnl").textContent = `Aaj ka P/L: ${d.pnl.toFixed(2)} USDT`;
-    $("coins").innerHTML = (d.scan || []).map(i =>
-      `<tr><td>${i.symbol}</td><td>${i.price}</td><td>${d.positions[i.symbol] ? "Holding" : i.buy ? "Buy signal" : "Wait"}</td></tr>`).join("");
-    $("log").textContent = d.log.join("\n");
-  } catch { $("pnl").textContent = "Internet check karo"; }
+const tg = Telegram.WebApp; tg.ready(); tg.expand();
+let data, chart;
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+const coin = s => esc(s.split("/")[0]) + "USDT";
+const cls = n => n >= 0 ? "up" : "dn";
+const sign = n => (n >= 0 ? "+" : "") + n.toFixed(2);
+
+async function api(q = "") {
+  const r = await fetch("/api/status" + q, { headers: { "x-init-data": tg.initData } });
+  if (!r.ok) throw new Error(r.status === 401 ? "Telegram bot se kholo" : "Server error");
+  return r.json();
 }
-load(); setInterval(load, 20000);
+function render() {
+  const total = data.positions.reduce((a, p) => a + p.pnl, 0);
+  $("total").textContent = sign(total); $("total").className = cls(total);
+  $("day").textContent = sign(data.pnl); $("day").className = cls(data.pnl);
+  $("pos").innerHTML = data.positions.map(p => `<div data-s="${esc(p.symbol)}">
+    <div class="row"><b><span class="${p.side === "long" ? "up" : "dn"}">${p.side.toUpperCase()}</span> ${coin(p.symbol)}</b>
+    <b class="${cls(p.pnl)}">${sign(p.pnl)} USDT (${sign(p.roi)}%)</b></div>
+    <div class="row m"><span>Size ${p.size.toFixed(2)}</span><span>Entry ${p.entry}</span><span>Mark ${p.mark}</span></div></div>`).join("")
+    || '<p class="m">Abhi koi position nahi</p>';
+  const q = $("q").value.toUpperCase();
+  $("list").innerHTML = data.markets.filter(m => coin(m[0]).includes(q)).map(([s, last, ch, vol]) =>
+    `<div class="row" data-s="${esc(s)}"><span><b>${coin(s)}</b><br><small>Vol ${(vol / 1e6).toFixed(1)}M</small></span>
+    <span>${last}</span><b class="${cls(ch)}">${sign(ch)}%</b></div>`).join("");
+  $("act").innerHTML = data.log.map(l => `<div class="row">${esc(l)}</div>`).join("");
+}
+async function draw() {
+  if (!chart) return;
+  const want = chart, k = await api("?chart=" + encodeURIComponent(want));
+  if (want !== chart) return;
+  const c = $("chart"), w = c.width = c.clientWidth * 2, h = c.height = 440, g = c.getContext("2d");
+  const hi = Math.max(...k.map(x => x[2])), lo = Math.min(...k.map(x => x[3]));
+  const y = v => 30 + (hi - v) / (hi - lo || 1) * (h - 60), step = w / k.length;
+  k.forEach(([, o, high, low, close], i) => {
+    g.fillStyle = close >= o ? "#2fc58c" : "#f25767";
+    const x = i * step;
+    g.fillRect(x + step / 2 - 1, y(high), 2, y(low) - y(high));
+    g.fillRect(x + 2, y(Math.max(o, close)), step - 4, Math.max(2, Math.abs(y(o) - y(close))));
+  });
+  g.fillStyle = "#8a94a6"; g.font = "22px system-ui";
+  g.fillText(hi, 4, 22); g.fillText(lo, 4, h - 6);
+}
+document.onclick = e => {
+  const tab = e.target.closest("[data-t]"), row = e.target.closest("[data-s]");
+  if (tab) {
+    document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b === tab));
+    ["pos", "mkt", "act"].forEach(id => $(id).hidden = id !== tab.dataset.t);
+  }
+  if (row) {
+    chart = row.dataset.s; $("chartBox").hidden = false;
+    $("name").textContent = chart.split("/")[0] + "USDT";
+    scrollTo(0, 0); draw().catch(() => {});
+  }
+};
+$("q").oninput = () => data && render();
+async function loop() {
+  try { data = await api(); render(); await draw(); $("msg").textContent = "Demo futures, live"; }
+  catch (e) { $("msg").textContent = e.message; }
+  setTimeout(loop, 5000);
+}
+loop();
 </script>
