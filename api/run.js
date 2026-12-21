@@ -4,6 +4,25 @@ const SIZE = 120, MAX_POSITIONS = 10, MAX_DAILY_LOSS = 10;
 const TP = 0.015, SL = 0.01;          // 1.5% profit, 1% stop
 const MIN_VOLUME = 50e6, SCAN = 60;   // 24h volume (USDT), kitne coin ki candle dekhni
 
+// AI sirf signal ko pass ya reject karta hai; size aur stop code ke haath me
+async function askAI(i, btc) {
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    signal: AbortSignal.timeout(8000),
+    headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "openai/gpt-oss-120b", reasoning_effort: "low", max_completion_tokens: 600,
+      response_format: { type: "json_object" },
+      messages: [
+        { role: "system", content: 'You filter 5-minute crypto futures breakout signals. Reject late, overextended or weak moves and moves against BTC. Reply only JSON: {"take":true|false,"reason":"max 12 words"}' },
+        { role: "user", content: JSON.stringify({ coin: i.symbol, side: i.side, volumeSpike: +i.power.toFixed(1), closes: i.closes, btcCloses: btc }) },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`Groq HTTP ${res.status}`);
+  return JSON.parse((await res.json()).choices[0].message.content);
+}
+
 async function analyse(ex, symbol) {
   const k = (await ex.fetchOHLCV(symbol, "5m", undefined, 30)).filter(c => c[0] + 300000 <= Date.now());
   const last = k[k.length - 1], prev = k.slice(-21, -1);
@@ -11,7 +30,8 @@ async function analyse(ex, symbol) {
   const spike = last[5] > 2 * vol;
   const side = spike && last[4] > Math.max(...prev.map(c => c[2])) ? "long"
     : spike && last[4] < Math.min(...prev.map(c => c[3])) ? "short" : null;
-  return { symbol, price: last[4], side, power: last[5] / vol, buy: side === "long" };
+  return { symbol, price: last[4], side, power: last[5] / vol, buy: side === "long",
+    closes: k.slice(-20).map(c => c[4]) };
 }
 
 module.exports = async (req, res) => {
@@ -72,10 +92,22 @@ module.exports = async (req, res) => {
       .slice(0, SCAN);
     const scan = (await Promise.all(active.map(t => analyse(ex, t.symbol).catch(() => null)))).filter(Boolean);
 
+    const btc = (await ex.fetchOHLCV("BTC/USDT:USDT", "5m", undefined, 20)).map(c => c[4]);
+    let asked = 0;
     for (const i of scan.filter(x => x.side).sort((a, b) => b.power - a.power)) {
       if (open.size >= MAX_POSITIONS || state.pnl <= -MAX_DAILY_LOSS) break;
       if (open.has(i.symbol) || Date.now() - (state.cool[i.symbol] || 0) < 900000) continue;
-      if (await db.get("paused")) break;
+      if (await db.get("paused") || asked >= 3) break; // free limit bachao
+      asked++;
+      try {
+        const ai = await askAI(i, btc);
+        if (ai.take !== true) {
+          state.cool[i.symbol] = Date.now();
+          log(`AI SKIP ${i.symbol}: ${ai.reason}`);
+          continue;
+        }
+        log(`AI OK ${i.symbol}: ${ai.reason}`);
+      } catch (e) { log(`AI fail: ${e.message}`); break; } // AI ke bina trade nahi
       try {
         await ex.setLeverage(1, i.symbol);
         const long = i.side === "long", dir = long ? 1 : -1, exit = long ? "sell" : "buy";
@@ -107,5 +139,5 @@ module.exports = async (req, res) => {
     await db.set("state", state);
     await db.del("lock");
   }
-  res.json({ ok: true, v: 6, last: state.log[0] || null });
+  res.json({ ok: true, v: 7, last: state.log[0] || null });
 };
