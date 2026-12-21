@@ -1,4 +1,3 @@
-const ccxt = require("ccxt");
 const db = require("../db");
 
 const COINS = ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT"];
@@ -34,6 +33,7 @@ module.exports = async (req, res) => {
     state.log = [`${time}  ${m}`, ...state.log].slice(0, 30);
   };
   try {
+    const { default: ccxt } = await import("ccxt");
     const ex = new ccxt.binance({ apiKey: process.env.BINANCE_KEY,
       secret: process.env.BINANCE_SECRET, enableRateLimit: true });
     ex.setSandboxMode(true); // testnet
@@ -82,5 +82,5 @@ module.exports = async (req, res) => {
     await db.set("state", state);
     await db.del("lock");
   }
-  res.json({ ok: true, last: state.log[0] || null });
+  res.json({ ok: true, v: 2, last: state.log[0] || null });
 };
