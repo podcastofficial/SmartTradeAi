@@ -16,13 +16,17 @@ nav button.on{color:#fff;border-color:#5b8cff}
 .row>*{flex:1}.row>:last-child{text-align:right}
 input{width:100%;box-sizing:border-box;padding:10px;background:#1a2130;border:0;border-radius:6px;color:#fff}
 canvas{width:100%;height:220px}
+.btns{display:flex;gap:8px;margin-top:12px}.btns button{flex:1;padding:11px;border:0;border-radius:6px;background:#252d3b;color:#fff;font:600 14px system-ui}
+#closeAll{background:#a8333f}
 </style>
 <header><small id="msg">Demo futures</small><div>Unrealized PnL (USDT)</div>
-<div id="total">--</div><small>Aaj ka realized PnL: <b id="day">--</b></small></header>
-<nav><button data-t="pos" class="on">Positions</button><button data-t="mkt">Markets</button><button data-t="act">Activity</button></nav>
+<div id="total">--</div><small>Aaj ka realized PnL: <b id="day">--</b></small>
+<div class="btns"><button id="toggle">Bot roko</button><button id="closeAll">Sab band karo</button></div></header>
+<nav><button data-t="pos" class="on">Positions</button><button data-t="mkt">Markets</button><button data-t="his">History</button><button data-t="act">Activity</button></nav>
 <section id="chartBox" hidden><b id="name"></b><canvas id="chart"></canvas><small>5 minute candles</small></section>
 <section id="pos"></section>
 <section id="mkt" hidden><input id="q" placeholder="Coin search karo"><div id="list"></div></section>
+<section id="his" hidden></section>
 <section id="act" hidden></section>
 <script>
 const $ = id => document.getElementById(id);
@@ -48,6 +52,14 @@ function render() {
     <b class="${cls(p.pnl)}">${sign(p.pnl)} USDT (${sign(p.roi)}%)</b></div>
     <div class="row m"><span>Size ${p.size.toFixed(2)}</span><span>Entry ${p.entry}</span><span>Mark ${p.mark}</span></div></div>`).join("")
     || '<p class="m">Abhi koi position nahi</p>';
+  $("toggle").textContent = data.paused ? "Bot chalu karo" : "Bot roko";
+  const s = data.stats;
+  $("his").innerHTML = `<div class="row"><span>Trades<br><b>${s.n}</b></span>
+    <span>Win rate<br><b>${s.n ? (100 * s.wins / s.n).toFixed(1) : 0}%</b></span>
+    <span>Net<br><b class="${cls(s.net)}">${sign(s.net)}</b></span>
+    <span>Fees<br><b>${s.fees.toFixed(2)}</b></span></div>` +
+    data.trades.map(t => `<div class="row"><span>${t.side.toUpperCase()} ${coin(t.symbol)}<br>
+    <small>${new Date(t.time).toLocaleString("en-IN")}</small></span><b class="${cls(t.net)}">${sign(t.net)}</b></div>`).join("");
   const q = $("q").value.toUpperCase();
   $("list").innerHTML = data.markets.filter(m => coin(m[0]).includes(q)).map(([s, last, ch, vol]) =>
     `<div class="row" data-s="${esc(s)}"><span><b>${coin(s)}</b><br><small>Vol ${(vol / 1e6).toFixed(1)}M</small></span>
@@ -74,7 +86,7 @@ document.onclick = e => {
   const tab = e.target.closest("[data-t]"), row = e.target.closest("[data-s]");
   if (tab) {
     document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b === tab));
-    ["pos", "mkt", "act"].forEach(id => $(id).hidden = id !== tab.dataset.t);
+    ["pos", "mkt", "his", "act"].forEach(id => $(id).hidden = id !== tab.dataset.t);
   }
   if (row) {
     chart = row.dataset.s; $("chartBox").hidden = false;
@@ -82,9 +94,20 @@ document.onclick = e => {
     scrollTo(0, 0); draw().catch(() => {});
   }
 };
+async function send(action) {
+  try {
+    const r = await fetch("/api/status", { method: "POST",
+      headers: { "x-init-data": tg.initData, "Content-Type": "application/json" },
+      body: JSON.stringify({ action }) });
+    const d = await r.json();
+    tg.showAlert(r.ok && d.ok ? "Ho gaya" : "Poora nahi hua, Binance Demo me check karo");
+  } catch { tg.showAlert("Internet check karo"); }
+}
+$("toggle").onclick = () => data && send(data.paused ? "resume" : "pause");
+$("closeAll").onclick = () => tg.showConfirm("Saari positions band karke bot rokna hai?", yes => yes && send("closeAll"));
 $("q").oninput = () => data && render();
 async function loop() {
-  try { data = await api(); render(); await draw(); $("msg").textContent = "Demo futures, live"; }
+  try { data = await api(); render(); await draw(); $("msg").textContent = data.paused ? "Bot ruka hua hai" : "Demo futures, bot chalu"; }
   catch (e) { $("msg").textContent = e.message; }
   setTimeout(loop, 5000);
 }
