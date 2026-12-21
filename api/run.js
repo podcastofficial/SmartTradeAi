@@ -1,8 +1,8 @@
 // Futures scalper, DEMO only. Saare USDT coins me se sabse active coins scan.
 const db = require("../db");
-const SIZE = 120, MAX_POSITIONS = 3, MAX_DAILY_LOSS = 10;
+const SIZE = 120, MAX_POSITIONS = 10, MAX_DAILY_LOSS = 10;
 const TP = 0.015, SL = 0.01;          // 1.5% profit, 1% stop
-const MIN_VOLUME = 50e6, SCAN = 30;   // 24h volume (USDT), kitne coin ki candle dekhni
+const MIN_VOLUME = 50e6, SCAN = 60;   // 24h volume (USDT), kitne coin ki candle dekhni
 
 async function analyse(ex, symbol) {
   const k = (await ex.fetchOHLCV(symbol, "5m", undefined, 30)).filter(c => c[0] + 300000 <= Date.now());
@@ -37,6 +37,16 @@ module.exports = async (req, res) => {
     const open = new Set((await ex.fetchPositions())
       .filter(p => Math.abs(p.contracts) > 0).map(p => p.symbol));
 
+    // 5 minute ho gaye to position band
+    for (const [symbol, p] of Object.entries(state.positions)) {
+      if (!open.has(symbol) || Date.now() - p.time < 300000) continue;
+      try {
+        await ex.createOrder(symbol, "market", p.side === "long" ? "sell" : "buy",
+          p.qty, undefined, { reduceOnly: true });
+        open.delete(symbol);
+      } catch (e) { log(`Time exit fail ${symbol}: ${e.message}`); }
+    }
+
     // band hui trades ka asli P/L
     for (const [symbol, p] of Object.entries(state.positions)) {
       if (open.has(symbol)) continue;
@@ -60,7 +70,7 @@ module.exports = async (req, res) => {
 
     for (const i of scan.filter(x => x.side).sort((a, b) => b.power - a.power)) {
       if (open.size >= MAX_POSITIONS || state.pnl <= -MAX_DAILY_LOSS) break;
-      if (open.has(i.symbol) || Date.now() - (state.cool[i.symbol] || 0) < 3600000) continue;
+      if (open.has(i.symbol) || Date.now() - (state.cool[i.symbol] || 0) < 900000) continue;
       try {
         await ex.setLeverage(1, i.symbol);
         const long = i.side === "long", dir = long ? 1 : -1, exit = long ? "sell" : "buy";
@@ -92,5 +102,5 @@ module.exports = async (req, res) => {
     await db.set("state", state);
     await db.del("lock");
   }
-  res.json({ ok: true, v: 4, last: state.log[0] || null });
+  res.json({ ok: true, v: 5, last: state.log[0] || null });
 };
