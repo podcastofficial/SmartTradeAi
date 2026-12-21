@@ -1,0 +1,1 @@
+{ "regions": ["bom1"], "functions": { "api/run.js": { "maxDuration": 60 } } }

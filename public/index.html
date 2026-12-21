@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Trading bot</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+body{font-family:system-ui;margin:16px;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#000)}
+table{width:100%;border-collapse:collapse}td{padding:8px 4px;border-bottom:1px solid #8885}
+pre{white-space:pre-wrap;font:13px system-ui}
+</style>
+<h2 id="pnl">Loading…</h2><p>Testnet mode</p><table id="coins"></table>
+<h3>Activity</h3><pre id="log"></pre>
+<script>
+const $ = id => document.getElementById(id);
+Telegram.WebApp.ready(); Telegram.WebApp.expand();
+async function load() {
+  try {
+    const r = await fetch("/api/status", { headers: { "x-init-data": Telegram.WebApp.initData } });
+    if (!r.ok) { $("pnl").textContent = r.status === 401 ? "Access nahi hai. Telegram bot se kholo." : "Server error"; return; }
+    const d = await r.json();
+    $("pnl").textContent = `Aaj ka P/L: ${d.pnl.toFixed(2)} USDT`;
+    $("coins").innerHTML = (d.scan || []).map(i =>
+      `<tr><td>${i.symbol}</td><td>${i.price}</td><td>${d.positions[i.symbol] ? "Holding" : i.buy ? "Buy signal" : "Wait"}</td></tr>`).join("");
+    $("log").textContent = d.log.join("\n");
+  } catch { $("pnl").textContent = "Internet check karo"; }
+}
+load(); setInterval(load, 20000);
+</script>
