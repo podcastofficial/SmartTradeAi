@@ -1,26 +1,17 @@
-// Binance USDT-M futures, DEMO trading only. Daily breakout, long + short.
+// Futures scalper, DEMO only. Saare USDT coins me se sabse active coins scan.
 const db = require("../db");
-
-const COINS = ["BTC", "ETH", "BNB", "SOL", "XRP"].map(c => `${c}/USDT:USDT`);
-const SIZE = 120;    // USDT position (BTC ka minimum order bada hota hai)
-const LEVERAGE = 1;
-const MAX_POSITIONS = 2;
+const SIZE = 120, MAX_POSITIONS = 3, MAX_DAILY_LOSS = 10;
+const TP = 0.015, SL = 0.01;          // 1.5% profit, 1% stop
+const MIN_VOLUME = 50e6, SCAN = 30;   // 24h volume (USDT), kitne coin ki candle dekhni
 
 async function analyse(ex, symbol) {
-  // aaj ki adhoori candle hata di
-  const k = (await ex.fetchOHLCV(symbol, "1d", undefined, 130)).filter(c => c[0] + 86400000 <= Date.now());
-  const last = k[k.length - 1], [t, , , , close] = last;
-  const high = n => Math.max(...k.slice(-n - 1, -1).map(c => c[2]));
-  const low = n => Math.min(...k.slice(-n - 1, -1).map(c => c[3]));
-  let atr = 0;
-  for (let i = k.length - 14; i < k.length; i++) {
-    const [, , h, l] = k[i], p = k[i - 1][4];
-    atr += Math.max(h - l, Math.abs(h - p), Math.abs(l - p)) / 14;
-  }
-  const avg = k.slice(-100).reduce((a, c) => a + c[4], 0) / 100;
-  return { symbol, t, price: close, atr, bull: close > avg,
-    up: close > high(20), down: close < low(20),
-    exitLong: close < low(10), exitShort: close > high(10) };
+  const k = (await ex.fetchOHLCV(symbol, "5m", undefined, 30)).filter(c => c[0] + 300000 <= Date.now());
+  const last = k[k.length - 1], prev = k.slice(-21, -1);
+  const vol = prev.reduce((a, c) => a + c[5], 0) / prev.length;
+  const spike = last[5] > 2 * vol;
+  const side = spike && last[4] > Math.max(...prev.map(c => c[2])) ? "long"
+    : spike && last[4] < Math.min(...prev.map(c => c[3])) ? "short" : null;
+  return { symbol, price: last[4], side, power: last[5] / vol, buy: side === "long" };
 }
 
 module.exports = async (req, res) => {
@@ -29,85 +20,77 @@ module.exports = async (req, res) => {
   if (!(await db.set("lock", 1, { nx: true, ex: 90 }))) return res.json({ skipped: true });
 
   let state = await db.get("state");
-  if (state?.mode !== "futures") state = { mode: "futures", positions: {}, done: {}, day: "", pnl: 0, log: [] };
+  if (state?.mode !== "scalp") state = { mode: "scalp", positions: {}, cool: {}, day: "", pnl: 0, log: [] };
   const log = m => {
     const time = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
     state.log = [`${time}  ${m}`, ...state.log].slice(0, 30);
-  };
-  const finish = (symbol, exit, why) => {
-    const p = state.positions[symbol];
-    const dir = p.side === "long" ? 1 : -1;
-    const profit = dir * (exit - p.entry) * p.qty - (exit + p.entry) * p.qty * 0.0005;
-    state.pnl += profit;
-    delete state.positions[symbol];
-    log(`CLOSE ${symbol} @ ${exit} (${why}) P/L ~${profit.toFixed(2)}`);
   };
   try {
     const { default: ccxt } = await import("ccxt");
     const ex = new ccxt.binanceusdm({ apiKey: process.env.BINANCE_DEMO_KEY,
       secret: process.env.BINANCE_DEMO_SECRET, enableRateLimit: true });
-    ex.enableDemoTrading(true); // nakli paisa
+    ex.enableDemoTrading(true);
     await ex.loadMarkets();
     const today = new Date().toISOString().slice(0, 10);
     if (state.day !== today) Object.assign(state, { day: today, pnl: 0 });
 
-    const scan = await Promise.all(COINS.map(s => analyse(ex, s)));
-    const btcBull = scan[0].bull;
-    const live = (await ex.fetchPositions(COINS)).filter(p => Math.abs(p.contracts) > 0);
-    const open = new Set(live.map(p => p.symbol));
+    const open = new Set((await ex.fetchPositions())
+      .filter(p => Math.abs(p.contracts) > 0).map(p => p.symbol));
 
-    // exits
-    for (const i of scan) {
-      const p = state.positions[i.symbol];
-      if (!p) continue;
+    // band hui trades ka asli P/L
+    for (const [symbol, p] of Object.entries(state.positions)) {
+      if (open.has(symbol)) continue;
       try {
-        if (!open.has(i.symbol)) { // exchange wala stop lag chuka
-          finish(i.symbol, p.stop, "stop/manual");
-        } else if (p.side === "long" ? i.exitLong : i.exitShort) {
-          const o = await ex.createOrder(i.symbol, "market", p.side === "long" ? "sell" : "buy",
-            p.qty, undefined, { reduceOnly: true });
-          await ex.cancelAllOrders(i.symbol, { trigger: true });
-          finish(i.symbol, o.average || i.price, "exit signal");
-          open.delete(i.symbol);
-        }
-        await db.set("state", state);
-      } catch (e) { log(`Exit fail ${i.symbol}: ${e.message}`); }
+        await ex.cancelAllOrders(symbol, { trigger: true }); // bacha hua TP/SL hatao
+        const fills = await ex.fetchMyTrades(symbol, p.time - 5000);
+        const net = fills.reduce((a, f) => a + Number(f.info.realizedPnl) - (f.fee?.cost || 0), 0);
+        state.pnl += net;
+        delete state.positions[symbol];
+        log(`CLOSE ${symbol} P/L ${net.toFixed(2)} USDT`);
+      } catch (e) { log(`Close check fail ${symbol}: ${e.message}`); }
     }
 
-    // entries: ek daily candle par ek hi baar
-    for (const i of scan) {
-      const side = i.up && btcBull ? "long" : i.down && !btcBull ? "short" : null;
-      if (!side || open.has(i.symbol) || state.done[i.symbol] === i.t) continue;
-      if (open.size >= MAX_POSITIONS) break;
+    const tickers = await ex.fetchTickers();
+    const active = Object.values(tickers)
+      .filter(t => ex.markets[t.symbol]?.swap && ex.markets[t.symbol]?.active &&
+        t.symbol.endsWith(":USDT") && t.quoteVolume > MIN_VOLUME)
+      .sort((a, b) => Math.abs(b.percentage) - Math.abs(a.percentage))
+      .slice(0, SCAN);
+    const scan = (await Promise.all(active.map(t => analyse(ex, t.symbol).catch(() => null)))).filter(Boolean);
+
+    for (const i of scan.filter(x => x.side).sort((a, b) => b.power - a.power)) {
+      if (open.size >= MAX_POSITIONS || state.pnl <= -MAX_DAILY_LOSS) break;
+      if (open.has(i.symbol) || Date.now() - (state.cool[i.symbol] || 0) < 3600000) continue;
       try {
-        await ex.setLeverage(LEVERAGE, i.symbol);
-        const price = (await ex.fetchTicker(i.symbol)).last;
-        const amt = Number(ex.amountToPrecision(i.symbol, SIZE / price));
-        const buy = side === "long" ? "buy" : "sell";
-        const exit = side === "long" ? "sell" : "buy";
-        const o = await ex.createOrder(i.symbol, "market", buy, amt);
-        const entry = o.average || price;
-        const stop = Number(ex.priceToPrecision(i.symbol, side === "long" ? entry - 2 * i.atr : entry + 2 * i.atr));
-        state.positions[i.symbol] = { side, qty: amt, entry, stop };
-        state.done[i.symbol] = i.t;
+        await ex.setLeverage(1, i.symbol);
+        const long = i.side === "long", dir = long ? 1 : -1, exit = long ? "sell" : "buy";
+        const amt = Number(ex.amountToPrecision(i.symbol, SIZE / i.price));
+        const time = Date.now();
+        const o = await ex.createOrder(i.symbol, "market", long ? "buy" : "sell", amt);
+        const entry = o.average || i.price;
+        state.positions[i.symbol] = { side: i.side, entry, qty: amt, time };
+        state.cool[i.symbol] = time;
         open.add(i.symbol);
-        log(`${side.toUpperCase()} ${i.symbol} @ ${entry}, stop ${stop}`);
+        log(`${i.side.toUpperCase()} ${i.symbol} @ ${entry}`);
         await db.set("state", state);
+        const price = x => Number(ex.priceToPrecision(i.symbol, x));
         try {
-          await ex.createOrder(i.symbol, "market", exit, amt, undefined, { stopLossPrice: stop, reduceOnly: true });
-        } catch (e) { // stop nahi laga to position turant band
+          await ex.createOrder(i.symbol, "market", exit, amt, undefined,
+            { stopLossPrice: price(entry * (1 - dir * SL)), reduceOnly: true });
+          await ex.createOrder(i.symbol, "market", exit, amt, undefined,
+            { takeProfitPrice: price(entry * (1 + dir * TP)), reduceOnly: true });
+        } catch (e) { // TP/SL nahi laga to turant band
           await ex.createOrder(i.symbol, "market", exit, amt, undefined, { reduceOnly: true });
-          open.delete(i.symbol);
-          finish(i.symbol, price, `stop order fail: ${e.message}`);
+          log(`TP/SL fail ${i.symbol}: ${e.message}`);
         }
       } catch (e) { log(`Entry fail ${i.symbol}: ${e.message}`); }
     }
-    state.scan = scan.map(i => ({ symbol: i.symbol, price: i.price, buy: i.up && btcBull }));
+    state.scan = scan.sort((a, b) => b.power - a.power).slice(0, 10);
   } catch (e) {
     log(`Error: ${e.message}`);
   } finally {
     await db.set("state", state);
     await db.del("lock");
   }
-  res.json({ ok: true, v: 3, last: state.log[0] || null });
+  res.json({ ok: true, v: 4, last: state.log[0] || null });
 };
