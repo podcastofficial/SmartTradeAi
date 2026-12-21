@@ -55,6 +55,10 @@ module.exports = async (req, res) => {
         const fills = await ex.fetchMyTrades(symbol, p.time - 5000);
         const net = fills.reduce((a, f) => a + Number(f.info.realizedPnl) - (f.fee?.cost || 0), 0);
         state.pnl += net;
+        const fee = fills.reduce((a, f) => a + (f.fee?.cost || 0), 0);
+        const st = (state.stats ||= { n: 0, wins: 0, net: 0, fees: 0 });
+        st.n++; st.wins += net > 0 ? 1 : 0; st.net += net; st.fees += fee;
+        state.trades = [{ symbol, side: p.side, net, time: Date.now() }, ...(state.trades || [])].slice(0, 50);
         delete state.positions[symbol];
         log(`CLOSE ${symbol} P/L ${net.toFixed(2)} USDT`);
       } catch (e) { log(`Close check fail ${symbol}: ${e.message}`); }
@@ -71,6 +75,7 @@ module.exports = async (req, res) => {
     for (const i of scan.filter(x => x.side).sort((a, b) => b.power - a.power)) {
       if (open.size >= MAX_POSITIONS || state.pnl <= -MAX_DAILY_LOSS) break;
       if (open.has(i.symbol) || Date.now() - (state.cool[i.symbol] || 0) < 900000) continue;
+      if (await db.get("paused")) break;
       try {
         await ex.setLeverage(1, i.symbol);
         const long = i.side === "long", dir = long ? 1 : -1, exit = long ? "sell" : "buy";
@@ -102,5 +107,5 @@ module.exports = async (req, res) => {
     await db.set("state", state);
     await db.del("lock");
   }
-  res.json({ ok: true, v: 5, last: state.log[0] || null });
+  res.json({ ok: true, v: 6, last: state.log[0] || null });
 };

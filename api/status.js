@@ -28,12 +28,34 @@ module.exports = async (req, res) => {
   if (!isOwner(req.headers["x-init-data"] || "")) return res.status(401).json({ error: "Not allowed" });
   res.setHeader("Cache-Control", "no-store");
   try {
+    if (req.method === "POST") {
+      const action = req.body?.action;
+      if (action === "resume") await db.set("paused", false);
+      else if (action === "pause" || action === "closeAll") await db.set("paused", true);
+      else return res.status(400).json({ error: "Unknown action" });
+      if (action !== "closeAll") return res.json({ ok: true });
+    }
     const ex = await getExchange();
+    if (req.method === "POST") {
+      const failed = [];
+      for (const p of await ex.fetchPositions()) {
+        if (!Math.abs(p.contracts)) continue;
+        try {
+          await ex.createOrder(p.symbol, "market", p.side === "long" ? "sell" : "buy",
+            Math.abs(p.contracts), undefined, { reduceOnly: true });
+        } catch (e) { failed.push(p.symbol); }
+      }
+      return res.json({ ok: !failed.length, failed });
+    }
     const symbol = new URL(req.url, "http://x").searchParams.get("chart");
     if (symbol) return res.json(await ex.fetchOHLCV(symbol, "5m", undefined, 60));
     const [positions, tickers, state] = await Promise.all(
       [ex.fetchPositions(), ex.fetchTickers(), db.get("state")]);
+    const paused = !!(await db.get("paused"));
     res.json({
+      paused,
+      stats: state?.stats || { n: 0, wins: 0, net: 0, fees: 0 },
+      trades: state?.trades || [],
       pnl: state?.pnl || 0,
       log: state?.log || [],
       positions: positions.filter(p => Math.abs(p.contracts) > 0).map(p => ({
